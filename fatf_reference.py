@@ -20,18 +20,18 @@ Two FATF lists exist:
     prohibited or automatically high-risk.
 
 Data below was verified directly against FATF's own published statements
-(fatf-gafi.org) dated 19 June 2026 - the most recent FATF Plenary as of
+(fatf-gafi.org) dated 30 October 2026 - the most recent FATF Plenary as of
 this agent's last verification. See `refresh_fatf_data()` for the
 optional, best-effort live-refresh path.
 """
 
-from datetime import datetime
+from tz_utils import zim_now_str
 
-FATF_PUBLICATION_DATE = "2026-06-19"
-FATF_VERIFIED_AT = "2026-09-05"  # date this snapshot was last confirmed against fatf-gafi.org
+FATF_PUBLICATION_DATE = "2026-10-30"
+FATF_VERIFIED_AT = "2026-12-03"  # date this snapshot was last confirmed against fatf-gafi.org
 
 # "Black list" - High-Risk Jurisdictions subject to a Call for Action.
-# Verified against https://www.fatf-gafi.org/en/publications/High-risk-and-other-monitored-jurisdictions/call-for-action-june-2026.html
+# Verified against https://www.fatf-gafi.org/en/publications/High-risk-and-other-monitored-jurisdictions/call-for-action-october-2026.html
 # Names below match countries_list.py's naming convention exactly so
 # lookups never depend on alias matching for the primary case.
 FATF_CALL_FOR_ACTION = [
@@ -40,38 +40,75 @@ FATF_CALL_FOR_ACTION = [
     "Myanmar",
 ]
 
-# "Grey list" - Jurisdictions under Increased Monitoring (22 as of 19 June 2026).
-# Verified against https://www.fatf-gafi.org/en/publications/High-risk-and-other-monitored-jurisdictions/increased-monitoring-june-2026.html
+# "Grey list" - Jurisdictions under Increased Monitoring (18 as of 30 October 2026;
+# Bulgaria, Cote d'Ivoire, DR Congo and Monaco were removed at that Plenary).
+# Verified against https://www.fatf-gafi.org/en/publications/High-risk-and-other-monitored-jurisdictions/increased-monitoring-october-2026.html
 FATF_INCREASED_MONITORING = [
-    "Angola", "Bolivia", "Bosnia and Herzegovina", "Bulgaria", "Cameroon",
-    "Ivory Coast", "DR Congo", "Haiti", "Iraq",
-    "Kenya", "Kuwait", "Laos", "Lebanon",
-    "Monaco", "Nepal", "Papua New Guinea", "South Sudan", "Syria",
+    "Angola", "Bolivia", "Bosnia and Herzegovina", "Cameroon",
+    "Haiti", "Iraq", "Kenya", "Kuwait", "Laos", "Lebanon",
+    "Nepal", "Papua New Guinea", "South Sudan", "Syria",
     "Venezuela", "Vietnam", "Virgin Islands (UK)", "Yemen",
 ]
 
+# Alternative spellings -> the canonical names used in countries_list.py.
+# Shared by get_fatf_status() AND normalize_country() so that FATF lookups,
+# the institution's own classifications and uploaded transaction data all
+# resolve "USA" / "United States" / "U.S." to the same key.
+COUNTRY_ALIASES = {
+    "dprk": "north korea",
+    "democratic people's republic of korea": "north korea",
+    "korea, north": "north korea",
+    "republic of korea": "south korea",
+    "korea, south": "south korea",
+    "lao pdr": "laos",
+    "lao people's democratic republic": "laos",
+    "cote d'ivoire": "ivory coast",
+    "c\u00f4te d'ivoire": "ivory coast",
+    "drc": "dr congo",
+    "congo (drc)": "dr congo",
+    "democratic republic of congo": "dr congo",
+    "democratic republic of the congo": "dr congo",
+    "british virgin islands": "virgin islands (uk)",
+    "bvi": "virgin islands (uk)",
+    "usa": "united states",
+    "us": "united states",
+    "u.s.": "united states",
+    "u.s.a.": "united states",
+    "united states of america": "united states",
+    "uk": "united kingdom",
+    "u.k.": "united kingdom",
+    "great britain": "united kingdom",
+    "england": "united kingdom",
+    "uae": "united arab emirates",
+    "russian federation": "russia",
+    "burma": "myanmar",
+    "czech republic": "czechia",
+    "swaziland": "eswatini",
+    "turkiye": "turkey",
+    "t\u00fcrkiye": "turkey",
+    "cape verde": "cabo verde",
+    "east timor": "timor-leste",
+    "republic of the congo": "congo (republic of)",
+    "congo-brazzaville": "congo (republic of)",
+}
 
-def get_fatf_status(country: str) -> str:
+
+def normalize_country(country) -> str:
+    """Canonical lower-case key for a country name (aliases resolved).
+    Safe on None/NaN/non-strings (returns "")."""
+    if country is None or (isinstance(country, float) and country != country):
+        return ""
+    c = str(country).strip().lower()
+    return COUNTRY_ALIASES.get(c, c)
+
+
+def get_fatf_status(country) -> str:
     """
     Returns one of: "Call for Action", "Increased Monitoring", "Not listed".
     Matching is case-insensitive and tolerates a few common alternative
     names/spellings not used in countries_list.py's canonical list.
     """
-    c = country.strip().lower()
-    aliases = {
-        "dprk": "north korea",
-        "democratic people's republic of korea": "north korea",
-        "lao pdr": "laos",
-        "lao people's democratic republic": "laos",
-        "cote d'ivoire": "ivory coast",
-        "côte d'ivoire": "ivory coast",
-        "drc": "dr congo",
-        "congo (drc)": "dr congo",
-        "democratic republic of congo": "dr congo",
-        "democratic republic of the congo": "dr congo",
-        "british virgin islands": "virgin islands (uk)",
-    }
-    c = aliases.get(c, c)
+    c = normalize_country(country)
 
     for entry in FATF_CALL_FOR_ACTION:
         if entry.lower() == c:
@@ -80,6 +117,20 @@ def get_fatf_status(country: str) -> str:
         if entry.lower() == c:
             return "Increased Monitoring"
     return "Not listed"
+
+
+_MONTHS = ["january", "february", "march", "april", "may", "june", "july",
+           "august", "september", "october", "november", "december"]
+
+
+def _publication_date_present(html: str) -> bool:
+    """True if the page references FATF_PUBLICATION_DATE in any common form.
+    FATF writes dates as "30 October 2026" and in URLs as "october-2026";
+    the previous check looked for "20261030" and so almost never matched."""
+    y, m, d = (int(x) for x in FATF_PUBLICATION_DATE.split("-"))
+    month = _MONTHS[m - 1]
+    text = " ".join(html.lower().split())
+    return (f"{d} {month} {y}" in text) or (f"{month}-{y}" in text) or (f"{month} {y}" in text)
 
 
 def refresh_fatf_data(timeout=8):
@@ -125,13 +176,13 @@ def refresh_fatf_data(timeout=8):
                        f"{FATF_PUBLICATION_DATE}) - no data was erased.",
         }
 
-    checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    checked_at = zim_now_str()
 
     # We look for a publication date string on the index page. If we can't
     # find any recognisable date reference, we report "possibly_outdated"
     # rather than assuming everything is fine - but again, we change
     # nothing about the bundled lists either way.
-    if FATF_PUBLICATION_DATE.replace("-", "") in html.replace("-", "").replace(" ", "").lower():
+    if _publication_date_present(html):
         return {
             "status": "current",
             "checked_at": checked_at,

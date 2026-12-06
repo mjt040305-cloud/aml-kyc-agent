@@ -54,7 +54,7 @@ SEVERITY_ICON = {"High": "\U0001F534", "Medium": "\U0001F7E0", "Low": "\U0001F7E
 # Exposed via the Streamlit sidebar so risk appetite can be tuned live.
 # ---------------------------------------------------------------------------
 DEFAULT_CONFIG = {
-    "structuring_threshold": 10000,      # currency units - reporting threshold
+    "structuring_threshold": 10000,      # USD - institutional structuring alert threshold
     "structuring_margin": 0.10,          # "just under" = within 10% of threshold
     # Institution-configured per-country risk classifications, e.g.
     # {"iran": "Critical", "syria": "High"}. Pre-seeded ONLY with the three
@@ -124,7 +124,7 @@ def _check_high_risk_country(row, customer_txns, cfg) -> dict:
     jurisdiction above Low - see fatf_reference.py).
     """
     country = str(row.get("counterparty_country", "")).strip()
-    classification = cfg["country_classifications"].get(country.lower())
+    classification = cfg["country_classifications"].get(fatf_reference.normalize_country(country))
     fatf_status = fatf_reference.get_fatf_status(country)
 
     if not classification or classification not in COUNTRY_CLASSIFICATION_WEIGHTS:
@@ -251,7 +251,7 @@ def analyse_transactions(df: pd.DataFrame, config: dict = None) -> pd.DataFrame:
     """
     cfg = {**DEFAULT_CONFIG, **(config or {})}
     cfg["country_classifications"] = {
-        k.strip().lower(): v for k, v in cfg["country_classifications"].items()
+        fatf_reference.normalize_country(k): v for k, v in cfg["country_classifications"].items()
     }
 
     df = df.copy()

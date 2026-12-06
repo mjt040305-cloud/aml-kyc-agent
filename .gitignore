@@ -1,6 +1,25 @@
+# Python
 __pycache__/
 *.pyc
 .venv/
+
+# Secrets - never commit
 .env
 .streamlit/secrets.toml
+
+# Databases: hold officer accounts (password hashes), cases and the audit trail
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+
+# Generated reports / local exports
+*.docx
+*.pdf
+*.xlsx
+notebook_compliance_report.csv
+
+# OS / editor
 .DS_Store
+.vscode/
+.idea/

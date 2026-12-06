@@ -23,25 +23,32 @@ The agent is orchestrated as an explicit **LangGraph state graph**
 (`agent_graph.py`), not a linear script:
 
 ```
-START -> analyse -> human_review (interrupt) -> output -> END
+START -> normalize -> analyse -> human_review (interrupt) -> output -> END
 ```
 
+- **normalize** - converts every transaction to its USD equivalent
+  (`fx_normalize.py`) before any rule runs. USD is the fixed AML baseline.
 - **analyse** - runs the rules engine and produces a risk score per
-  transaction, decomposed into four categories (see below).
-- **human_review** - calls LangGraph's `interrupt()`. This genuinely
-  **pauses graph execution**, checkpointed via an in-memory checkpointer
-  keyed to the session. The graph cannot reach `output` for a flagged
-  transaction until the caller resumes it with a `Command(resume=...)`
-  containing a compliance officer's decision - this is a structural
-  control, not just a disabled button in the UI.
-- **output** - resumes once decisions are supplied and merges them into
-  the final, exportable report.
+  transaction, decomposed into four categories (see section 3).
+- **human_review** - calls LangGraph's `interrupt()`, which pauses graph
+  execution. The graph only continues when it is resumed with a
+  `Command(resume=...)` holding a real decision for **every** Medium/High
+  transaction: `resume_pipeline()` checks this before resuming, and the node
+  itself raises `IncompleteReviewError` as a backstop. Resuming with missing
+  or "Pending" decisions is refused - this is enforced in the graph, not only
+  by a disabled button in the UI.
+- **output** - merges the decisions into the final, exportable report and
+  assigns a SAR reference per escalated transaction (unique per case, e.g.
+  `SAR-2026-00003-01`).
 
 No LLM call is required for the graph to run - "agent" here refers to the
 autonomous, stateful, multi-step orchestration of the compliance workflow.
-This keeps the deployed app free to run with no API key required, while
-still demonstrating genuine agent architecture, checkpointed state, and a
-structural (not just cosmetic) human-in-the-loop control.
+
+**Surviving a restart:** the LangGraph checkpointer is in-memory, but each case
+is also persisted in SQLite (`case_store.py`). If the server restarts mid-review,
+`resume_pipeline(..., restore=...)` re-runs the pipeline from the saved case to
+rebuild the paused state and then resumes it, so the officer's saved decisions
+are not lost.
 
 ## 3. Risk scoring model
 
@@ -57,55 +64,65 @@ Overall Risk Score = Customer Risk + Transaction Risk
 | Category | What it captures | Rules in this category |
 |---|---|---|
 | **Customer Risk** | Existing KYC classification | Elevated KYC risk profile |
-| **Transaction Risk** | Characteristics of this transaction | Structuring/smurfing, round-number amount |
-| **Geographic Risk** | Counterparty jurisdiction | High-risk country |
+| **Transaction Risk** | Characteristics of this transaction | Structuring (just under the threshold), round-number amount |
+| **Geographic Risk** | Counterparty jurisdiction | Institution-classified high-risk country (FATF status shown alongside, never auto-applied) |
 | **Behavioural Risk** | Deviation from the customer's own pattern | Rapid fund movement, velocity deviation |
 
 Each triggered rule is shown in the UI with a severity indicator
-(🔴 High / 🟠 Medium / 🟢 Low) and a plain-English reason, e.g.:
-
-```
-AML Rules Triggered
-🔴 High-risk jurisdiction (Geographic) - Counterparty jurisdiction 'Iran' is on the high-risk country list
-🟠 Elevated KYC risk profile (Customer) - Customer is already flagged High risk...
-🟢 Round-number amount (Transaction) - Large round-number amount ($15,000.00)...
-```
+(High / Medium / Low) and a plain-English reason.
 
 ## 4. What the agent does (pipeline)
 
-1. **Read** - ingest a CSV of transactions (uploaded by the user, or the
-   bundled sample dataset).
-2. **Analyse** - score every transaction across the four risk categories
-   above using six explainable rules.
-3. **Decide/flag** - transactions are bucketed into None / Low / Medium /
-   High risk based on the summed score.
-4. **Human oversight checkpoint** - the LangGraph agent pauses execution
-   (via `interrupt()`) and presents every Medium/High risk transaction to
-   a compliance officer, who must record a decision (Approve as false
-   positive / Escalate to SAR filing / Dismiss) before the graph can
-   proceed. **No transaction is ever auto-reported by the agent.**
-5. **Output** - the graph resumes and produces a downloadable,
-   human-reviewed compliance log (CSV) suitable for internal audit or
-   regulatory filing.
+1. **Read** - ingest a CSV (uploaded, or the bundled sample). The upload is
+   validated first (`input_validation.py`): duplicate/blank transaction IDs,
+   non-numeric or non-positive amounts, bad dates and unsupported currencies
+   block the run with a clear message.
+2. **Normalize** - every amount is converted to USD with a live or manually
+   overridden rate. The original amount/currency are always preserved. A manual
+   override requires a reason and is written to the case audit trail.
+3. **Analyse** - six explainable rules across the four risk categories.
+4. **Decide/flag** - buckets: None / Low / Medium / High.
+5. **Human oversight checkpoint** - every Medium/High transaction needs a
+   decision (Approve as false positive / Escalate to SAR filing / Dismiss).
+   **No transaction is ever auto-reported by the agent.**
+6. **Two-person sign-off (maker-checker)** - a High-risk transaction escalated
+   to SAR filing needs a second, different, senior officer to co-sign (or
+   override) before the case completes.
+7. **Output** - reviewed compliance report (CSV/PDF), escalation hand-off (Word)
+   and, once co-signed, the SAR filing package (Word) using the narrative
+   exactly as the reviewing officer left it.
 
 ## 5. Repository structure
 
 ```
 aml-agent/
 ├── app.py                          # Streamlit UI - drives the agent graph
-├── agent_graph.py                  # LangGraph orchestration (analyse -> human_review -> output)
-├── rules_engine.py                 # Rules + risk-category scoring logic
-├── currency.py                     # Reporting-currency conversion (USD/ZAR/ZiG/GBP/EUR)
+├── agent_graph.py                  # LangGraph orchestration (normalize -> analyse -> human_review -> output)
+├── rules_engine.py                 # Rules + risk-category scoring
+├── fx_normalize.py                 # USD normalization (live rate or manual override)
+├── input_validation.py             # Upload checks run before the agent starts
+├── fatf_reference.py               # FATF Call-for-Action / Increased-Monitoring lists + country aliases
+├── countries_list.py               # Selectable jurisdictions
 ├── regulatory_watch.py             # Zimbabwe AML/CFT framework + live RBZ guideline check
-├── pdf_report.py                   # PDF compliance report generation
-├── sample_transactions.csv         # Simulated dataset for demo/testing
+├── auth_db.py                      # Officer accounts (PBKDF2, lockout, senior-role invite)
+├── case_store.py                   # SQLite case storage, audit log, two-person sign-off
+├── pdf_report.py                   # PDF compliance report
+├── sar_narrative.py                # Draft SAR narrative (local template, no API)
+├── sar_filing_report.py            # SAR filing package (Word)
+├── escalation_report.py            # Escalation hand-off (Word)
+├── audio_alert.py                  # Optional audible alert tone
+├── tz_utils.py                     # Africa/Harare timestamps
+├── sample_transactions.csv         # Simulated dataset
+├── test_agent.py                   # FX / geography / rules tests
+├── test_workflow.py                # Case store, auth, FATF, validation, graph tests
+├── AML_KYC_Agent_Walkthrough.ipynb # Colab walkthrough
 ├── requirements.txt
-├── .streamlit/secrets.toml.example # Template for any future API keys (no real secrets)
+├── .streamlit/secrets.toml.example # Template (incl. SENIOR_INVITE_CODE)
 ├── .gitignore
 └── README.md
 ```
 
-## 5a. Zimbabwe AML/CFT regulatory grounding
+## 6. Zimbabwe AML/CFT regulatory grounding
 
 The rules engine's design is grounded in Zimbabwe's actual AML/CFT
 framework (see `regulatory_watch.py` for full detail and source links):
@@ -138,79 +155,99 @@ not read, summarise, or interpret legal text, and it is not a substitute
 for the compliance officer's own regulatory monitoring obligations or for
 consulting the source documents directly.
 
-## 6. Running locally
+## 7. Running locally
 
 ```bash
 git clone <your-repo-url>
 cd aml-agent
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+source .venv/bin/activate        # Windows (Git Bash): source .venv/Scripts/activate
 pip install -r requirements.txt
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml   # then edit SENIOR_INVITE_CODE
 streamlit run app.py
 ```
 
 Then open the local URL Streamlit prints (usually http://localhost:8501).
+
+Run the tests:
+
+```bash
+python3 test_agent.py
+python3 test_workflow.py
+```
+
+**First-time setup of accounts:** anyone can register a plain *Compliance
+Officer*. *Senior Compliance Officer* and *Compliance Manager* (the only roles
+that can co-sign High-risk escalations) need the administrator invite code from
+`SENIOR_INVITE_CODE`. To demo the maker-checker flow, register one officer, then
+register a second account with a senior role using the invite code.
 
 Click **"Use sample data instead"** to try it immediately, or upload your own
 CSV with these columns:
 
 | column | description |
 |---|---|
-| transaction_id | unique transaction reference |
+| transaction_id | unique transaction reference (duplicates are rejected) |
 | customer_id | unique customer reference |
 | date | transaction date/time |
-| amount | transaction amount |
+| amount | transaction amount in `currency` (must be > 0) |
+| currency | optional: USD / ZAR / ZWG (ZiG accepted); blank or missing = USD |
 | counterparty_country | country of the receiving/sending party |
 | transaction_type | e.g. wire_transfer, cash_deposit, mobile_money |
 | customer_risk_profile | Low / Medium / High (from existing KYC records) |
 
-## 7. Deploying to Streamlit Community Cloud
+## 8. Deploying to Streamlit Community Cloud
 
-1. Push this repository to GitHub (public or accessible to your grader).
+1. Push this repository to GitHub (public or accessible to your grader). Check
+   that no `*.db` file or `secrets.toml` is committed (`.gitignore` covers both).
 2. Go to [share.streamlit.io](https://share.streamlit.io), sign in, and click
-   "New app".
-3. Select this repository, branch `main`, and file path `app.py`.
-4. Deploy. No secrets are required for the app to run in its current form.
-5. If you extend the agent with an LLM call (e.g. to generate a narrative
-   summary of flagged transactions), add your API key under the app's
-   **Settings > Secrets** panel using the format shown in
-   `.streamlit/secrets.toml.example` - never commit a real key to GitHub.
+   "New app". Select this repository, branch `main`, file `app.py`.
+3. In **Advanced settings**, choose a Python version you have tested on, and
+   paste your secrets (see `.streamlit/secrets.toml.example`) - at minimum
+   `SENIOR_INVITE_CODE`.
+4. Deploy. Note the SQLite files live on the container's disk and can be reset
+   by a redeploy/recycle on the free tier (see Limitations).
 
-## 8. Data and security notes
+## 9. Data and security notes
 
-- All data used for testing/demo is **synthetically generated**
-  (`sample_transactions.csv`); no real customer or client data is used.
-- The app does not connect to any live banking system.
-- No API keys or credentials are committed to this repository.
+- All data used for testing/demo is **synthetically generated**; no real
+  customer or client data is used. The app does not connect to any banking system.
+- Passwords and security answers are hashed with PBKDF2-HMAC-SHA256 (600,000
+  iterations, per-user salt). Accounts lock for 15 minutes after 5 failed
+  sign-in or reset attempts. Password reset does not reveal whether an account
+  exists. Officer records held in the session never include hashes.
+- Signing out clears the entire session, so the next officer cannot see the
+  previous officer's data.
+- The database files are git-ignored; no API keys or credentials are committed.
 
-## 9. Limitations
+## 10. Limitations
 
 - Rules are threshold-based and illustrative, not calibrated against a real
-  institution's transaction history or a regulator-approved policy.
+  institution's history or a regulator-approved policy.
+- The structuring rule looks at **single** transactions just under the
+  threshold. It does not yet aggregate several smaller transactions by the same
+  customer over a window (classic smurfing); the rapid-movement rule only
+  partially covers that.
 - No entity-resolution/network analysis across related accounts.
-- The LangGraph checkpointer is in-memory (`MemorySaver`), so paused agent
-  runs do not survive an app restart; a production deployment would swap
-  this for a persistent checkpointer (e.g. Postgres/SQLite) so paused,
-  awaiting-review runs and their audit trail survive restarts.
-- The live RBZ regulatory check depends on the RBZ website's structure
-  and availability. It was built and syntax-tested against the site's
-  actual current markup, but automated fetches from a cloud environment
-  can be blocked by bot-protection measures outside this agent's control;
-  the feature is designed to fail gracefully with a clear message rather
-  than crash if that happens, but a failed live check should not be read
-  as "no regulatory changes" - always verify against the official RBZ/FIU
-  sites directly.
+- SQLite on Streamlit Community Cloud is not guaranteed to survive a redeploy;
+  production would use a persistent database. The security-question reset is a
+  convenience for a prototype, not a production-grade recovery mechanism.
+- The audit log is append-only by convention (the app never edits or deletes
+  rows) but is not cryptographically tamper-evident.
+- The FATF lists are a bundled snapshot (verified 3 Dec 2026 against the 30
+  October 2026 Plenary). FATF publishes updates around February, June and
+  October; update `fatf_reference.py` after each one.
+- The live RBZ regulatory check depends on the RBZ website's structure and
+  availability and may be blocked from a cloud host; a failed check must not be
+  read as "no regulatory changes" - always verify at the official RBZ/FIU sites.
 - Intended as an educational prototype, not a production compliance system.
 
-## 10. Human oversight checkpoint
+## 11. Human oversight checkpoint
 
-This is the core control built into the agent's architecture: the graph
-structurally cannot reach its output node for a flagged transaction without
-a human decision. The rules engine only ever *proposes* a risk
-classification; LangGraph's `interrupt()` genuinely pauses execution at the
-`human_review` node until a compliance officer supplies a decision for
-every Medium/High risk transaction. The app visibly warns while any
-decision is still pending, and the "Submit reviews & resume agent" button
-is disabled until every transaction has one. This keeps a human accountable
-for any regulatory filing decision, consistent with AML/CFT compliance
-practice and the literature on human-in-the-loop compliance systems.
+This is the core control built into the agent's architecture. The rules engine
+only ever *proposes* a risk classification; LangGraph's `interrupt()` pauses
+execution at `human_review` until a compliance officer supplies a decision for
+every Medium/High risk transaction. The app warns while any decision is
+pending and keeps **CONFIRM & SIGN DECISION** disabled; independently of the UI,
+the graph refuses to resume with missing decisions. High-risk SAR escalations
+additionally need a second, different, senior officer's signature.

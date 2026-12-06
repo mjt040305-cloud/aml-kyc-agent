@@ -4,8 +4,10 @@ audio_alert.py
 Generates a short audible alert tone entirely in Python (stdlib `wave` +
 `struct` only - no external audio file, no extra dependency, nothing
 fetched from the internet). Used to sound an alert in the officer's
-browser when a newly-analysed batch contains a transaction that breaches
-the institution's configured structuring alert threshold.
+browser when a newly-analysed batch contains a Medium/High transaction that
+triggered at least one AML rule (see transaction_triggered_any_rule). The
+narrower transaction_breaches_threshold() check is kept available for
+anyone who wants threshold-only alerts, but the app does not use it.
 
 This is a UX convenience only - it never substitutes for the actual
 human review step. The transaction still goes through the normal

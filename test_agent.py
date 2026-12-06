@@ -205,7 +205,7 @@ def test_9():
         # Whatever happened (network blocked in this sandbox, success, or
         # mismatch), the bundled lists must remain intact and non-empty:
         check("TEST 9: FATF_CALL_FOR_ACTION was not erased", len(fr.FATF_CALL_FOR_ACTION) == 3)
-        check("TEST 9: FATF_INCREASED_MONITORING was not erased", len(fr.FATF_INCREASED_MONITORING) == 22)
+        check("TEST 9: FATF_INCREASED_MONITORING was not erased", len(fr.FATF_INCREASED_MONITORING) == 18)
     except Exception as e:
         check("TEST 9: refresh_fatf_data() must not raise", False, str(e))
 
@@ -394,8 +394,8 @@ def test_geo_10_fatf_update_failure_continuity():
     check("GEO TEST 10: refresh_fatf_data() never raises regardless of network outcome", isinstance(result, dict))
     check("GEO TEST 10: FATF_CALL_FOR_ACTION remains exactly 3 entries after any refresh attempt",
           len(fatf_reference.FATF_CALL_FOR_ACTION) == 3)
-    check("GEO TEST 10: FATF_INCREASED_MONITORING remains exactly 22 entries after any refresh attempt",
-          len(fatf_reference.FATF_INCREASED_MONITORING) == 22)
+    check("GEO TEST 10: FATF_INCREASED_MONITORING remains exactly 18 entries after any refresh attempt",
+          len(fatf_reference.FATF_INCREASED_MONITORING) == 18)
     check("GEO TEST 10: application can continue scoring transactions after a refresh attempt",
           _single_txn_result("Iran")["risk_bucket"] in ("High", "Medium", "Low", "None"))
 

@@ -35,6 +35,13 @@ CATEGORY_PHRASE = {
 }
 
 
+def _num(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _rule_sentence(rule: dict) -> str:
     label = rule.get("label", "an AML rule")
     category = rule.get("category", "")
@@ -56,10 +63,10 @@ def generate_sar_narrative(transaction: dict):
     cust = transaction.get("customer_id", "N/A")
     date = transaction.get("date", "N/A")
     oc = transaction.get("original_currency", "USD")
-    oa = transaction.get("original_amount", transaction.get("amount", 0))
-    usd = transaction.get("usd_equivalent", transaction.get("amount", 0))
+    oa = _num(transaction.get("original_amount", transaction.get("amount", 0)))
+    usd = _num(transaction.get("usd_equivalent", transaction.get("amount", 0)))
     country = transaction.get("counterparty_country", "an unspecified jurisdiction")
-    txn_type = transaction.get("transaction_type", "transaction")
+    txn_type = str(transaction.get("transaction_type") or "transaction").replace("_", " ")
     kyc_profile = transaction.get("customer_risk_profile", "Low")
     score = transaction.get("risk_score", "N/A")
     bucket = transaction.get("risk_bucket", "N/A")

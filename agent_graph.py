@@ -30,13 +30,13 @@ architecture with explainability and auditability built in.
 """
 
 from typing import TypedDict, List, Dict, Any
-from datetime import datetime
 import pandas as pd
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command, interrupt
 
+from tz_utils import zim_now
 from rules_engine import analyse_transactions
 from fx_normalize import normalize_transactions, MissingFXRateError
 
@@ -58,6 +58,27 @@ class AgentState(TypedDict):
     analysed: List[Dict[str, Any]]       # rows + risk_score/bucket/breakdown
     reviews: Dict[str, Dict[str, Any]]   # transaction_id -> {status, reviewer, notes}
     final_report: List[Dict[str, Any]]
+    case_id: str                         # used to build SAR references that are unique across cases
+
+
+class IncompleteReviewError(Exception):
+    """Raised when the graph is resumed without a real decision for every
+    Medium/High transaction. This is the structural backstop behind the
+    UI's disabled button: the graph itself refuses to reach `output`."""
+    def __init__(self, missing_ids):
+        self.missing_ids = list(missing_ids)
+        super().__init__(f"Missing human decision for: {', '.join(self.missing_ids)}")
+
+
+def _missing_decisions(pending, reviews):
+    """IDs in `pending` with no recorded, non-Pending decision in `reviews`."""
+    reviews = reviews or {}
+    missing = []
+    for t in pending:
+        r = reviews.get(t["transaction_id"]) or {}
+        if not r.get("status") or r.get("status") == "Pending":
+            missing.append(t["transaction_id"])
+    return missing
 
 
 def node_normalize(state: AgentState) -> AgentState:
@@ -124,6 +145,9 @@ def node_human_review(state: AgentState) -> AgentState:
         return state
 
     reviews = interrupt({"pending_transactions": pending})
+    missing = _missing_decisions(pending, reviews)
+    if missing:
+        raise IncompleteReviewError(missing)
     state["reviews"] = reviews
     return state
 
@@ -133,7 +157,14 @@ def node_output(state: AgentState) -> AgentState:
     reviews = state.get("reviews", {}) or {}
     final = []
     sar_counter = 1
-    year = datetime.now().year
+    case_id = state.get("case_id") or ""
+    # SAR reference: unique per case (e.g. AML-2026-00003 -> SAR-2026-00003-01).
+    # The old per-run counter restarted at 0001 for every batch, so two
+    # different cases could carry the same SAR number.
+    if case_id.startswith("AML-"):
+        sar_base = "SAR-" + case_id[len("AML-"):]
+    else:
+        sar_base = f"SAR-{zim_now().year}-{(case_id or 'NOCASE')}"
     for t in state["analysed"]:
         r = reviews.get(t["transaction_id"], {})
         needs_review = t["risk_bucket"] in ("High", "Medium")
@@ -142,7 +173,7 @@ def node_output(state: AgentState) -> AgentState:
         t["reviewer_notes"] = r.get("notes", "")
         t["reviewed_by"] = r.get("reviewer", "")
         if t["review_status"] == "Escalate to SAR filing":
-            t["case_reference"] = f"SAR-{year}-{sar_counter:04d}"
+            t["case_reference"] = f"{sar_base}-{sar_counter:02d}"
             sar_counter += 1
         else:
             t["case_reference"] = ""
@@ -171,7 +202,8 @@ def build_agent_graph():
 
 def run_pipeline(compiled_graph, transactions: List[Dict[str, Any]], thread_id: str,
                   rules_config: Dict[str, Any] = None,
-                  fx_rates: Dict[str, float] = None, fx_sources: Dict[str, Dict[str, Any]] = None):
+                  fx_rates: Dict[str, float] = None, fx_sources: Dict[str, Dict[str, Any]] = None,
+                  case_id: str = None):
     """
     Start (or restart) a fresh run of the agent for a given thread_id.
 
@@ -196,6 +228,7 @@ def run_pipeline(compiled_graph, transactions: List[Dict[str, Any]], thread_id: 
         "normalized": [],
         "rules_config": rules_config or {},
         "analysed": [], "reviews": {}, "final_report": [],
+        "case_id": case_id or "",
     }
     try:
         result = compiled_graph.invoke(initial_state, config=graph_config)
@@ -224,12 +257,55 @@ def run_pipeline(compiled_graph, transactions: List[Dict[str, Any]], thread_id: 
     return {"status": "complete", "final_report": result["final_report"]}
 
 
-def resume_pipeline(compiled_graph, reviews: Dict[str, Dict[str, Any]], thread_id: str):
+def resume_pipeline(compiled_graph, reviews: Dict[str, Dict[str, Any]], thread_id: str, restore: Dict[str, Any] = None):
     """
     Resume a paused agent run with the compliance officer's decisions.
 
     `reviews` maps transaction_id -> {"status": ..., "reviewer": ..., "notes": ...}
+
+    `restore` (optional) lets a case survive an app restart. The in-memory
+    checkpointer is wiped when the server restarts, but the case itself is
+    persisted in SQLite; if no paused run exists for `thread_id`, the
+    pipeline is re-run from `restore` ({"transactions", "rules_config",
+    "fx_rates", "fx_sources", "case_id"}) to rebuild the paused state, and
+    THEN resumed. Without it a missing checkpoint is reported, not guessed.
+
+    Returns one of:
+      {"status": "complete", "final_report": [...]}
+      {"status": "incomplete_reviews", "missing": [transaction_id, ...]}
+      {"status": "no_checkpoint"}   (nothing to resume and no `restore` given)
+      {"status": "fx_error", "missing_currencies": [...]}
+      {"status": "error", "message": "..."}
     """
     graph_config = {"configurable": {"thread_id": thread_id}}
+
+    def _paused_snapshot():
+        snap = compiled_graph.get_state(graph_config)
+        paused = bool(snap and snap.next and (snap.values or {}).get("analysed"))
+        return snap, paused
+
+    snapshot, paused = _paused_snapshot()
+    if not paused:
+        if not restore:
+            return {"status": "no_checkpoint"}
+        rerun = run_pipeline(
+            compiled_graph, restore["transactions"], thread_id,
+            rules_config=restore.get("rules_config"),
+            fx_rates=restore.get("fx_rates"), fx_sources=restore.get("fx_sources"),
+            case_id=restore.get("case_id"),
+        )
+        if rerun["status"] == "fx_error":
+            return rerun
+        if rerun["status"] != "awaiting_review":
+            return {"status": "error", "message": "Could not rebuild the paused review after a restart."}
+        snapshot, paused = _paused_snapshot()
+        if not paused:
+            return {"status": "error", "message": "Could not rebuild the paused review after a restart."}
+
+    pending = [t for t in snapshot.values["analysed"] if t["risk_bucket"] in ("High", "Medium")]
+    missing = _missing_decisions(pending, reviews)
+    if missing:
+        return {"status": "incomplete_reviews", "missing": missing}
+
     result = compiled_graph.invoke(Command(resume=reviews), config=graph_config)
     return {"status": "complete", "final_report": result["final_report"]}

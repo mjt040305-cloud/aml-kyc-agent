@@ -35,7 +35,7 @@ Run locally with:  streamlit run app.py
 
 import streamlit as st
 import pandas as pd
-from datetime import datetime
+from pathlib import Path
 from tz_utils import zim_now_str
 import uuid
 import tempfile
@@ -45,7 +45,9 @@ from io import BytesIO
 from agent_graph import build_agent_graph, run_pipeline, resume_pipeline
 from rules_engine import SEVERITY_ICON, CATEGORIES, DEFAULT_CONFIG
 from pdf_report import build_pdf
-from fx_normalize import SUPPORTED_CURRENCIES, CURRENCY_LABELS, FALLBACK_STARTING_RATE_TO_USD, fetch_live_rate
+from fx_normalize import (SUPPORTED_CURRENCIES, CURRENCY_LABELS, FALLBACK_STARTING_RATE_TO_USD,
+                          fetch_live_rate, normalize_currency_code)
+import input_validation
 from countries_list import ALL_COUNTRIES
 import fatf_reference
 import regulatory_watch
@@ -57,6 +59,18 @@ import escalation_report
 import audio_alert
 
 st.set_page_config(page_title="AML/KYC Compliance Agent", page_icon="\U0001F6E1\uFE0F", layout="wide")
+
+
+def _senior_invite_code():
+    """Administrator-held invite code that unlocks senior-role registration.
+    Set SENIOR_INVITE_CODE in .streamlit/secrets.toml (or the Streamlit Cloud
+    Secrets panel), or the AML_SENIOR_INVITE_CODE environment variable. If
+    neither is set, senior accounts cannot be created through the app."""
+    try:
+        code = st.secrets.get("SENIOR_INVITE_CODE")
+    except Exception:
+        code = None
+    return code or os.environ.get("AML_SENIOR_INVITE_CODE") or None
 
 auth_db.init_auth_db()
 case_store.init_case_db()
@@ -80,19 +94,31 @@ if st.session_state.authenticated_officer is None:
             login_pw = st.text_input("Password", type="password")
             submitted = st.form_submit_button("Sign In", type="primary")
         if submitted:
-            officer = auth_db.verify_login(login_id, login_pw)
-            if officer:
-                st.session_state.authenticated_officer = officer
-                st.rerun()
+            wait = auth_db.lockout_remaining(login_id)
+            if wait:
+                st.error(f"Too many failed sign-in attempts. Try again in {wait // 60 + 1} minute(s).")
             else:
-                st.error("Invalid credentials.")
+                officer = auth_db.verify_login(login_id, login_pw)
+                if officer:
+                    st.session_state.authenticated_officer = officer
+                    st.rerun()
+                else:
+                    wait = auth_db.lockout_remaining(login_id)
+                    if wait:
+                        st.error(f"Too many failed sign-in attempts. This account is locked for {wait // 60 + 1} minute(s).")
+                    else:
+                        st.error("Invalid credentials.")
 
     with tab_register:
         with st.form("register_form", clear_on_submit=True):
             full_name = st.text_input("Full Name")
             officer_id_input = st.text_input("Employee / Officer ID")
             email = st.text_input("Official Email")
-            role = st.selectbox("Role", ["Compliance Officer", "Senior Compliance Officer", "Compliance Manager"])
+            role = st.selectbox("Role", auth_db.ALL_ROLES)
+            invite_code = st.text_input(
+                "Administrator invite code (required for Senior Compliance Officer / Compliance Manager only)",
+                type="password",
+            )
             pw1 = st.text_input("Password", type="password")
             pw2 = st.text_input("Confirm Password", type="password")
             st.caption("Set a security question now so you can reset your password yourself later if you forget it.")
@@ -105,29 +131,31 @@ if st.session_state.authenticated_officer is None:
             elif not sec_answer.strip():
                 st.error("A security answer is required so you can reset your password later.")
             else:
-                ok, msg = auth_db.register_officer(full_name, officer_id_input, email, pw1, role, sec_question, sec_answer)
+                ok, msg = auth_db.register_officer(
+                    full_name, officer_id_input, email, pw1, role, sec_question, sec_answer,
+                    invite_code=invite_code, expected_invite_code=_senior_invite_code(),
+                )
                 (st.success if ok else st.error)(msg)
 
     with tab_reset:
         st.caption("Reset your password using the security question you set at registration \u2014 no email required.")
         reset_id = st.text_input("Officer ID or Email", key="reset_id_lookup")
         if reset_id:
+            # Always shows a question (a decoy for unknown accounts) so this
+            # screen cannot be used to discover which accounts exist.
             question = auth_db.get_security_question(reset_id)
-            if question is None:
-                st.warning("No security question is on file for this account. Contact your administrator to reset your password.")
-            else:
-                with st.form("reset_form", clear_on_submit=True):
-                    st.markdown(f"**Security question:** {question}")
-                    reset_answer = st.text_input("Your answer")
-                    new_pw1 = st.text_input("New password", type="password")
-                    new_pw2 = st.text_input("Confirm new password", type="password")
-                    reset_submitted = st.form_submit_button("Reset Password", type="primary")
-                if reset_submitted:
-                    if new_pw1 != new_pw2:
-                        st.error("New passwords do not match.")
-                    else:
-                        ok, msg = auth_db.reset_password(reset_id, reset_answer, new_pw1)
-                        (st.success if ok else st.error)(msg)
+            with st.form("reset_form", clear_on_submit=True):
+                st.markdown(f"**Security question:** {question}")
+                reset_answer = st.text_input("Your answer")
+                new_pw1 = st.text_input("New password", type="password")
+                new_pw2 = st.text_input("Confirm new password", type="password")
+                reset_submitted = st.form_submit_button("Reset Password", type="primary")
+            if reset_submitted:
+                if new_pw1 != new_pw2:
+                    st.error("New passwords do not match.")
+                else:
+                    ok, msg = auth_db.reset_password(reset_id, reset_answer, new_pw1)
+                    (st.success if ok else st.error)(msg)
 
     st.stop()
 
@@ -171,6 +199,13 @@ def get_graph():
     return build_agent_graph()
 
 graph = get_graph()
+
+
+@st.cache_data
+def _alert_tone_html():
+    """The 5-second tone is synthesised sample-by-sample in pure Python; build it once."""
+    return audio_alert.alert_audio_html(audio_alert.generate_alert_tone())
+
 
 officer = st.session_state.authenticated_officer
 
@@ -452,8 +487,10 @@ if my_cosigned_cases:
 with st.sidebar:
     st.caption(f"Signed in as **{officer['full_name']}** ({officer['officer_id']}) \u2014 {officer['role']}")
     if st.button("Sign out"):
-        st.session_state.authenticated_officer = None
-        st.session_state.case_id = None
+        # Clear EVERYTHING (uploaded data, results, decisions, FX state) so the
+        # next officer on this browser session cannot see or act on this
+        # officer's cases.
+        st.session_state.clear()
         st.rerun()
     st.divider()
     st.header("\u2699\uFE0F Agent Configuration")
@@ -531,13 +568,22 @@ with st.sidebar:
                     f"Manual override (1 {code} = ? USD)", min_value=0.0000001,
                     value=float(current_rate), step=0.0001, format="%.6f", key=f"manual_{code}"
                 )
+                override_reason = st.text_input(
+                    "Reason for override (required)", key=f"reason_{code}",
+                    help="Recorded in the case audit trail - a rate change can change which transactions are flagged.",
+                )
                 if st.button(f"Apply manual override", key=f"apply_{code}"):
-                    st.session_state.fx_rates[code] = manual_rate
-                    st.session_state.fx_sources[code] = {
-                        "source": "Manual Override",
-                        "timestamp": zim_now_str("%Y-%m-%d %H:%M:%S"),
-                    }
-                    st.success(f"Manual override recorded for {code}. This does not modify any original transaction data.")
+                    if not override_reason.strip():
+                        st.error("Enter a reason for the override first.")
+                    else:
+                        st.session_state.fx_rates[code] = manual_rate
+                        st.session_state.fx_sources[code] = {
+                            "source": "Manual Override",
+                            "timestamp": zim_now_str("%Y-%m-%d %H:%M:%S"),
+                            "set_by": officer["officer_id"],
+                            "reason": override_reason.strip(),
+                        }
+                        st.success(f"Manual override recorded for {code}. This does not modify any original transaction data.")
 
             src = st.session_state.fx_sources.get(code)
             if src:
@@ -784,7 +830,7 @@ if uploaded_file is not None:
         st.session_state.pending_transactions = []
         st.session_state.audit_trail = []
 elif use_sample:
-    st.session_state.raw_df = pd.read_csv("sample_transactions.csv")
+    st.session_state.raw_df = pd.read_csv(Path(__file__).parent / "sample_transactions.csv")
     st.session_state.last_loaded_file_id = "__sample__"
     st.session_state.pipeline_status = None
     st.session_state.case_id = None
@@ -803,7 +849,15 @@ if raw_df is not None:
         st.dataframe(raw_df.head(10), use_container_width=True)
 
         # Determine which currencies are present and whether all have a resolved rate
-        present_currencies = sorted(raw_df["currency"].str.upper().str.replace("ZIG", "ZWG").unique().tolist()) if "currency" in raw_df.columns else ["USD"]
+        present_currencies = (
+            sorted({normalize_currency_code(c) for c in raw_df["currency"].fillna("USD")})
+            if "currency" in raw_df.columns else ["USD"]
+        )
+        validation_errors, validation_warnings = input_validation.validate_transactions(raw_df)
+        for _msg in validation_errors:
+            st.error(f"\u26D4 {_msg}")
+        for _msg in validation_warnings:
+            st.warning(f"\u26A0\uFE0F {_msg}")
         missing_rates = [c for c in present_currencies if c not in st.session_state.fx_rates]
 
         if missing_rates:
@@ -812,7 +866,7 @@ if raw_df is not None:
                 f"Set a live or manual rate in the sidebar's Currency & FX Normalization panel before running analysis."
             )
 
-        if st.button("\u25B6 Run compliance analysis", type="primary", disabled=bool(missing_rates)):
+        if st.button("\u25B6 Run compliance analysis", type="primary", disabled=bool(missing_rates) or bool(validation_errors)):
             with st.spinner("Agent normalizing currencies and analysing transactions..."):
                 st.session_state.thread_id = str(uuid.uuid4())  # fresh run each time
                 st.session_state.audit_trail = []
@@ -821,6 +875,7 @@ if raw_df is not None:
                     graph, raw_df.to_dict("records"), st.session_state.thread_id,
                     rules_config=st.session_state.rules_config,
                     fx_rates=st.session_state.fx_rates, fx_sources=st.session_state.fx_sources,
+                    case_id=st.session_state.case_id,
                 )
             if result["status"] == "fx_error":
                 st.error(f"\u26A0\uFE0F Missing FX rate for: {', '.join(result['missing_currencies'])}. No transaction was evaluated - fix rates in the sidebar and retry.")
@@ -842,6 +897,15 @@ if raw_df is not None:
                 )
                 case_store.append_audit(st.session_state.case_id, officer["officer_id"], officer["full_name"],
                                          "ANALYSIS COMPLETE", previous_status=None, new_status="in_progress")
+                # Any manual FX override used for this run goes into the audit trail with who/why.
+                for _code, _src in st.session_state.fx_sources.items():
+                    if _src.get("source") == "Manual Override":
+                        case_store.append_audit(
+                            st.session_state.case_id, officer["officer_id"], officer["full_name"],
+                            f"FX MANUAL OVERRIDE USED ({_code} = {st.session_state.fx_rates.get(_code)} USD)",
+                            previous_status="in_progress", new_status="in_progress",
+                            decision=f"reason: {_src.get('reason', 'not recorded')} (set {_src.get('timestamp', '')} by {_src.get('set_by', officer['officer_id'])})",
+                        )
 
                 # Sound alert - the button click that got us here is about
                 # to trigger st.rerun() below, which would discard any
@@ -893,7 +957,7 @@ def render_risk_breakdown(txn):
             f"AML Baseline: **USD**  |  Conversion Status: {txn.get('fx_conversion_status', 'n/a')}"
         )
         country = txn.get("counterparty_country", "")
-        classification = st.session_state.country_classifications.get(country.lower(), "Not classified")
+        classification = st.session_state.country_classifications.get(fatf_reference.normalize_country(country), "Not classified")
         fatf_status = fatf_reference.get_fatf_status(country)
         st.markdown(
             f"Jurisdiction: **{country}**  |  FATF Status: **{fatf_status}**  |  "
@@ -1005,7 +1069,7 @@ if st.session_state.pipeline_status in ("awaiting_review", "complete"):
         if high_risk_ids:
             st.error(f"\u26A0\uFE0F **HIGH RISK: {len(high_risk_ids)} transaction(s) require immediate attention: {', '.join(high_risk_ids)}**")
 
-        st.markdown(audio_alert.alert_audio_html(audio_alert.generate_alert_tone()), unsafe_allow_html=True)
+        st.markdown(_alert_tone_html(), unsafe_allow_html=True)
 
     m1, m2, m3 = st.columns(3)
     m1.metric("Total transactions", total)
@@ -1112,14 +1176,41 @@ if st.session_state.pipeline_status in ("awaiting_review", "complete"):
             reviewed_at = zim_now_str("%Y-%m-%d %H:%M:%S")
             for txn_id, d in decisions.items():
                 d["reviewed_at"] = reviewed_at
+            with st.spinner("Resuming agent graph and generating final report..."):
+                # `restore` lets this work even after an app restart wiped the in-memory
+                # checkpoint: the paused review is rebuilt from the saved case first.
+                result = resume_pipeline(
+                    graph, decisions, st.session_state.thread_id,
+                    restore={
+                        "transactions": st.session_state.raw_df.to_dict("records") if st.session_state.raw_df is not None else [],
+                        "rules_config": st.session_state.rules_config,
+                        "fx_rates": st.session_state.fx_rates,
+                        "fx_sources": st.session_state.fx_sources,
+                        "case_id": st.session_state.case_id,
+                    },
+                )
+            if result["status"] == "incomplete_reviews":
+                st.error(f"Every flagged transaction needs a decision first. Still missing: {', '.join(result['missing'])}")
+                st.stop()
+            elif result["status"] != "complete":
+                st.error(f"The agent could not be resumed ({result.get('status')}: {result.get('message', result.get('missing_currencies', ''))}). "
+                         f"Your decisions are saved - re-open the case and try again.")
+                st.stop()
+            for txn_id, d in decisions.items():
                 st.session_state.audit_trail.append({
                     "transaction_id": txn_id, "status": d["status"],
                     "reviewer": d["reviewer"], "notes": d["notes"], "reviewed_at": reviewed_at,
                 })
-            with st.spinner("Resuming agent graph and generating final report..."):
-                result = resume_pipeline(graph, decisions, st.session_state.thread_id)
             st.session_state.pipeline_status = "complete"
             st.session_state.final_report = result["final_report"]
+
+            # Keep the SAR narrative exactly as the officer left it, so the SAR
+            # filing package contains what was reviewed - not a fresh template.
+            for _t in st.session_state.final_report:
+                _nk = f"sar_narrative_{_t['transaction_id']}"
+                _text = st.session_state.get(f"edit_{_nk}") or st.session_state.get(_nk)
+                if _text:
+                    _t["sar_narrative"] = _text
 
             # CRITICAL: persist the final report NOW, before any branch
             # below locks the case (mark_case_completed / submit_for_cosign

@@ -37,7 +37,7 @@ legal advice or the officer's own regulatory monitoring obligations.
 """
 
 import re
-from datetime import datetime
+from tz_utils import zim_now_str
 
 RBZ_GUIDELINES_URL = "https://www.rbz.co.zw/index.php/regulation-supervision/regulation-supervision/guidelines-circulars-and-public-notices"
 
@@ -254,7 +254,7 @@ def check_for_updates(timeout=8):
 
     return {
         "status": "ok",
-        "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "checked_at": zim_now_str(),
         "total_found": len(found_titles),
         "new_or_changed": new_items,
         "snapshot_date": SNAPSHOT_DATE,

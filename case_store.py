@@ -23,6 +23,9 @@ external database (e.g. Postgres) - the schema and functions below are
 written so that swap is a drop-in change (only get_conn() would need to
 target a different backend).
 
+Ownership/status protection: save_case() refuses to touch a case owned by a different
+officer, and refuses to revert a case that is awaiting co-signature.
+
 Completed-case protection: once a case's status is 'completed', save_case()
 refuses to modify its decision fields - any further authorized action is
 recorded as a NEW audit_log entry, never a silent overwrite of the
@@ -32,18 +35,26 @@ original signed decision.
 import sqlite3
 import json
 import os
-from datetime import datetime
-from tz_utils import zim_now_str
+from tz_utils import zim_now_str, zim_now
 from contextlib import contextmanager
+
+# Roles allowed to give a second (co-sign / override) signature on a High-risk
+# escalation. Enforced here as well as in app.py (defense in depth).
+SECOND_SIGNER_ROLES = {"Senior Compliance Officer", "Compliance Manager"}
 
 DB_PATH = os.environ.get("AML_AGENT_DB_PATH", "aml_agent.db")
 
 
 @contextmanager
-def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+def get_conn(immediate=False):
+    """Yields a SQLite connection. timeout avoids 'database is locked' errors
+    under concurrent officers; immediate=True takes the write lock up front
+    so a read-then-write sequence cannot interleave with another writer."""
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     finally:
@@ -110,14 +121,22 @@ def init_case_db():
 
 
 def generate_case_id():
-    """e.g. AML-2026-00125 - sequential per year."""
-    year = datetime.now().year
+    """e.g. AML-2026-00125 - sequential per year.
+
+    The next number is MAX(existing numeric suffix)+1 taken over BOTH the
+    cases table and the audit_log, so a deleted case's ID is never handed
+    out again (the old COUNT(*)+1 scheme re-issued IDs after a delete, which
+    let a new case collide with - and overwrite - someone else's case)."""
+    year = zim_now().year
+    prefix = f"AML-{year}-"
+    highest = 0
     with get_conn() as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) as n FROM cases WHERE case_id LIKE ?", (f"AML-{year}-%",)
-        ).fetchone()
-    seq = row["n"] + 1
-    return f"AML-{year}-{seq:05d}"
+        for table in ("cases", "audit_log"):
+            for row in conn.execute(f"SELECT DISTINCT case_id FROM {table} WHERE case_id LIKE ?", (prefix + "%",)):
+                suffix = row["case_id"][len(prefix):]
+                if suffix.isdigit():
+                    highest = max(highest, int(suffix))
+    return f"{prefix}{highest + 1:05d}"
 
 
 def _now():
@@ -144,11 +163,19 @@ def save_case(case_id, officer_id, **fields):
     if not case_id or not officer_id:
         return False, "Cannot save a case without a valid case_id and officer_id."
 
-    with get_conn() as conn:
-        existing = conn.execute("SELECT status FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+    with get_conn(immediate=True) as conn:
+        existing = conn.execute("SELECT status, officer_id FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+
+        if existing and existing["officer_id"] != officer_id:
+            return False, "This case belongs to a different officer and cannot be modified by you."
 
         if existing and existing["status"] == "completed":
             return False, "This case is completed and its signed decision cannot be modified."
+
+        # A case awaiting a second officer's signature must not be pushed
+        # back to 'in_progress' (e.g. by an autosave from a stale session).
+        if existing and existing["status"] == "pending_cosign" and fields.get("status", "pending_cosign") != "pending_cosign":
+            return False, "This case is awaiting a second sign-off and cannot be reverted."
 
         json_fields = {
             "transactions_json", "fx_state_json", "rules_config_json", "analysed_json",
@@ -285,6 +312,9 @@ def archive_completed_case(case_id, officer_id, officer_name):
         return False, "Case not found."
     if case["status"] != "completed":
         return False, "Only fully completed cases can be archived from your list."
+    is_cosigner = any(e.get("second_officer_id") == officer_id for e in (case.get("cosign") or {}).values())
+    if case["officer_id"] != officer_id and not is_cosigner:
+        return False, "You can only archive cases you originated or co-signed."
 
     hidden_by = case.get("hidden_by") or []
     if officer_id not in hidden_by:
@@ -343,14 +373,24 @@ def delete_case(case_id, officer_id, officer_name):
 
 def mark_case_completed(case_id, officer_id, officer_name, decision_summary):
     """Finalizes a case. After this call, save_case() will refuse further
-    modification of this case's fields - see save_case()'s docstring."""
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE cases SET status = 'completed', updated_at = ? WHERE case_id = ?",
-            (_now(), case_id),
-        )
+    modification of this case's fields - see save_case()'s docstring.
+    Only the case's own officer can complete it, and only from 'in_progress'
+    (calling it again on an already-completed case just adds the audit entry,
+    which app.py uses to log one entry per decision)."""
+    with get_conn(immediate=True) as conn:
+        row = conn.execute("SELECT officer_id, status FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+        if row is None or row["officer_id"] != officer_id:
+            return False
+        if row["status"] not in ("in_progress", "completed"):
+            return False
+        if row["status"] == "in_progress":
+            conn.execute(
+                "UPDATE cases SET status = 'completed', updated_at = ? WHERE case_id = ?",
+                (_now(), case_id),
+            )
     append_audit(case_id, officer_id, officer_name, "SIGN & COMPLETE DECISION",
                  previous_status="in_progress", new_status="completed", decision=decision_summary)
+    return True
 
 
 def append_audit(case_id, officer_id, officer_name, action, previous_status=None, new_status=None, decision=None):
@@ -365,7 +405,7 @@ def append_audit(case_id, officer_id, officer_name, action, previous_status=None
 def get_audit_trail(case_id):
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM audit_log WHERE case_id = ? ORDER BY timestamp ASC", (case_id,)
+            "SELECT * FROM audit_log WHERE case_id = ? ORDER BY id ASC", (case_id,)
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -382,6 +422,10 @@ def get_audit_trail(case_id):
 # 'completed' - at which point save_case()'s existing completed-lock
 # takes over exactly as it does for a single-signature case.
 # ---------------------------------------------------------------------------
+
+_CONCURRENT_EDIT_MSG = ("Another officer changed this case at the same moment - nothing was saved. "
+                        "Refresh and try again.")
+
 
 def submit_for_cosign(case_id, officer_id, officer_name, officer_role, cosign_requirements: dict):
     """
@@ -484,7 +528,8 @@ def list_pending_cosign(exclude_officer_id):
     return results
 
 
-def record_second_signature(case_id, transaction_id, second_officer_id, second_officer_name, second_officer_role):
+def record_second_signature(case_id, transaction_id, second_officer_id, second_officer_name, second_officer_role,
+                            allowed_roles=SECOND_SIGNER_ROLES):
     """
     Records a second officer's co-signature for one transaction in a case
     awaiting sign-off. Refuses if the second officer is the same as the
@@ -497,6 +542,8 @@ def record_second_signature(case_id, transaction_id, second_officer_id, second_o
 
     Returns (success: bool, message: str).
     """
+    if allowed_roles is not None and second_officer_role not in allowed_roles:
+        return False, "Your role is not authorised to give a second sign-off."
     case = load_case(case_id)
     if case is None:
         return False, "Case not found."
@@ -525,10 +572,13 @@ def record_second_signature(case_id, transaction_id, second_officer_id, second_o
     new_status = "completed" if all_signed else "pending_cosign"
 
     with get_conn() as conn:
-        conn.execute(
-            "UPDATE cases SET cosign_json = ?, status = ?, updated_at = ? WHERE case_id = ?",
-            (json.dumps(cosign), new_status, _now(), case_id),
+        cur = conn.execute(
+            "UPDATE cases SET cosign_json = ?, status = ?, updated_at = ? "
+            "WHERE case_id = ? AND status = 'pending_cosign' AND cosign_json = ?",
+            (json.dumps(cosign), new_status, _now(), case_id, case["cosign_json"]),
         )
+        if cur.rowcount == 0:
+            return False, _CONCURRENT_EDIT_MSG
     append_audit(case_id, second_officer_id, second_officer_name, "SECOND SIGN-OFF (CO-SIGN)",
                  previous_status="pending_cosign", new_status=new_status,
                  decision=f"{transaction_id}: co-signed")
@@ -539,7 +589,8 @@ def record_second_signature(case_id, transaction_id, second_officer_id, second_o
     return True, "Co-signature recorded." + (" All required signatures received - case is now completed." if all_signed else " Awaiting further co-signature(s) on this case.")
 
 
-def override_cosign_decision(case_id, transaction_id, officer_id, officer_name, officer_role, new_status, notes=""):
+def override_cosign_decision(case_id, transaction_id, officer_id, officer_name, officer_role, new_status, notes="",
+                             allowed_roles=SECOND_SIGNER_ROLES):
     """
     Lets the SECOND officer disagree with the first officer's escalation
     and record a DIFFERENT final judgement instead of simply co-signing
@@ -556,6 +607,8 @@ def override_cosign_decision(case_id, transaction_id, officer_id, officer_name, 
 
     Returns (success: bool, message: str).
     """
+    if allowed_roles is not None and officer_role not in allowed_roles:
+        return False, "Your role is not authorised to review this escalation."
     case = load_case(case_id)
     if case is None:
         return False, "Case not found."
@@ -586,18 +639,21 @@ def override_cosign_decision(case_id, transaction_id, officer_id, officer_name, 
     for txn in final_report:
         if txn.get("transaction_id") == transaction_id:
             txn["review_status"] = new_status
-            txn["reviewer_notes"] = (txn.get("reviewer_notes") or "") + \
-                f" [Second-officer override by {officer_name}: {notes}]" if notes else \
-                (txn.get("reviewer_notes") or "") + f" [Second-officer override by {officer_name}]"
+            suffix = f" [Second-officer override by {officer_name}: {notes}]" if notes \
+                else f" [Second-officer override by {officer_name}]"
+            txn["reviewer_notes"] = (txn.get("reviewer_notes") or "") + suffix
 
     all_signed = all(e.get("second_officer_id") for e in cosign.values())
     new_case_status = "completed" if all_signed else "pending_cosign"
 
     with get_conn() as conn:
-        conn.execute(
-            "UPDATE cases SET cosign_json = ?, final_report_json = ?, status = ?, updated_at = ? WHERE case_id = ?",
-            (json.dumps(cosign), json.dumps(final_report), new_case_status, _now(), case_id),
+        cur = conn.execute(
+            "UPDATE cases SET cosign_json = ?, final_report_json = ?, status = ?, updated_at = ? "
+            "WHERE case_id = ? AND status = 'pending_cosign' AND cosign_json = ?",
+            (json.dumps(cosign), json.dumps(final_report), new_case_status, _now(), case_id, case["cosign_json"]),
         )
+        if cur.rowcount == 0:
+            return False, _CONCURRENT_EDIT_MSG
     append_audit(case_id, officer_id, officer_name, "SECOND OFFICER OVERRODE DECISION",
                  previous_status="pending_cosign", new_status=new_case_status,
                  decision=f"{transaction_id}: '{original_decision}' overridden to '{new_status}'" + (f" - {notes}" if notes else ""))
@@ -651,10 +707,13 @@ def cancel_cosign_request(case_id, transaction_id, officer_id, officer_name, new
     new_case_status = "pending_cosign" if remaining_pending else "completed"
 
     with get_conn() as conn:
-        conn.execute(
-            "UPDATE cases SET cosign_json = ?, final_report_json = ?, status = ?, updated_at = ? WHERE case_id = ?",
-            (json.dumps(cosign), json.dumps(final_report), new_case_status, _now(), case_id),
+        cur = conn.execute(
+            "UPDATE cases SET cosign_json = ?, final_report_json = ?, status = ?, updated_at = ? "
+            "WHERE case_id = ? AND status = 'pending_cosign' AND cosign_json = ?",
+            (json.dumps(cosign), json.dumps(final_report), new_case_status, _now(), case_id, case["cosign_json"]),
         )
+        if cur.rowcount == 0:
+            return False, _CONCURRENT_EDIT_MSG
     append_audit(case_id, officer_id, officer_name, "CO-SIGN REQUEST CANCELLED",
                  previous_status="pending_cosign", new_status=new_case_status,
                  decision=f"{transaction_id}: withdrawn, changed to '{new_status}'")

@@ -16,7 +16,6 @@ This is deliberately different from sar_filing_report.py:
   investigation" handoff, not the final regulator submission.
 """
 
-from datetime import datetime
 from tz_utils import zim_now_str
 from docx import Document
 from docx.shared import Pt, RGBColor, Inches
@@ -73,8 +72,8 @@ def build_escalation_report_docx(final_report: list, case_id: str, output_path: 
         heading.add_run(f"Transaction {txn.get('transaction_id', 'N/A')}").font.color.rgb = NAVY
 
         oc = txn.get("original_currency", "USD")
-        oa = txn.get("original_amount", txn.get("amount", 0)) or 0
-        usd = txn.get("usd_equivalent", txn.get("amount", 0)) or 0
+        oa = float(txn.get("original_amount", txn.get("amount", 0)) or 0)
+        usd = float(txn.get("usd_equivalent", txn.get("amount", 0)) or 0)
 
         table = doc.add_table(rows=0, cols=2)
         table.style = "Light Grid Accent 1"

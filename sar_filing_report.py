@@ -20,7 +20,6 @@ template - this uses python-docx, the Python library for generating
 npm "docx" package used for document authoring in other contexts).
 """
 
-from datetime import datetime
 from tz_utils import zim_now_str
 from docx import Document
 from docx.shared import Pt, RGBColor, Inches
@@ -83,8 +82,8 @@ def build_sar_filing_docx(case: dict, output_path: str):
         heading.add_run(f"Transaction {tid}").font.color.rgb = NAVY
 
         oc = txn.get("original_currency", "USD")
-        oa = txn.get("original_amount", txn.get("amount", 0)) or 0
-        usd = txn.get("usd_equivalent", txn.get("amount", 0)) or 0
+        oa = float(txn.get("original_amount", txn.get("amount", 0)) or 0)
+        usd = float(txn.get("usd_equivalent", txn.get("amount", 0)) or 0)
 
         table = doc.add_table(rows=0, cols=2)
         table.style = "Light Grid Accent 1"
@@ -123,7 +122,11 @@ def build_sar_filing_docx(case: dict, output_path: str):
 
         doc.add_paragraph()
         doc.add_paragraph("Narrative:").runs[0].bold = True
-        narrative, _ = sar_narrative.generate_sar_narrative(txn)
+        # Use the narrative exactly as the reviewing officer left it (saved with the
+        # decision); only fall back to the untouched template if none was saved.
+        narrative = txn.get("sar_narrative")
+        if not (narrative or "").strip():
+            narrative, _ = sar_narrative.generate_sar_narrative(txn)
         for para_text in (narrative or "").split("\n\n"):
             if para_text.strip():
                 doc.add_paragraph(para_text.strip())

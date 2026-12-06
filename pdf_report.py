@@ -18,8 +18,8 @@ system dependencies, which keeps the Streamlit Community Cloud deployment
 simple (no LaTeX/wkhtmltopdf install step required).
 """
 
-from datetime import datetime
 from fpdf import FPDF
+from tz_utils import zim_now_str
 
 import fatf_reference
 
@@ -29,7 +29,8 @@ LIGHTGREY = (240, 240, 240)
 PDF_SAFE_SYMBOL = {"USD": "$", "ZAR": "R", "ZWG": "ZiG "}
 
 
-def _fmt(amount: float, currency_code: str) -> str:
+def _fmt(amount, currency_code: str) -> str:
+    amount = float(amount or 0)
     symbol = PDF_SAFE_SYMBOL.get(currency_code, "")
     return f"{symbol}{amount:,.2f}" if symbol else f"{currency_code} {amount:,.2f}"
 
@@ -43,7 +44,7 @@ class ComplianceReportPDF(FPDF):
         self.set_font("Helvetica", "", 9)
         self.set_text_color(90, 90, 90)
         self.set_x(self.l_margin)
-        self.multi_cell(0, 6, f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} - Educational prototype, simulated data only", align="C")
+        self.multi_cell(0, 6, f"Generated {zim_now_str('%Y-%m-%d %H:%M')} (Zimbabwe time) - Educational prototype, simulated data only", align="C")
         self.ln(4)
 
     def footer(self):
@@ -52,6 +53,14 @@ class ComplianceReportPDF(FPDF):
         self.set_font("Helvetica", "I", 8)
         self.set_text_color(120, 120, 120)
         self.multi_cell(0, 10, f"Page {self.page_no()}", align="C")
+
+
+def _inst_class(classifications: dict, country) -> str:
+    key = fatf_reference.normalize_country(country)
+    for k, v in classifications.items():
+        if fatf_reference.normalize_country(k) == key:
+            return v
+    return "Not classified"
 
 
 def _safe(text) -> str:
@@ -120,7 +129,7 @@ def build_pdf(final_report: list, rules_config: dict, output_path: str):
     pdf.set_x(pdf.l_margin)
     pdf.multi_cell(0, 8, "Flagged Transactions (Medium/High Risk) - Full Audit Trail")
 
-    col_widths = [14, 16, 22, 20, 18, 10, 14, 18, 22, 18, 40, 24, 18]
+    col_widths = [14, 16, 22, 20, 18, 10, 18, 18, 22, 18, 36, 24, 18]
     headers = ["Txn ID", "Customer", "Original Amt", "USD Equiv.", "FX Source",
                "Score", "Case #", "Country", "FATF Status", "Inst. Class.",
                "Flag Reasons", "Decision", "Reviewer"]
@@ -143,7 +152,7 @@ def build_pdf(final_report: list, rules_config: dict, output_path: str):
 
         country = t.get("counterparty_country", "")
         fatf_status = fatf_reference.get_fatf_status(country)
-        inst_class = country_classifications.get(country.lower(), "Not classified")
+        inst_class = _inst_class(country_classifications, country)
         original_currency = t.get("original_currency", "USD")
         original_amount = t.get("original_amount", t.get("amount", 0))
 

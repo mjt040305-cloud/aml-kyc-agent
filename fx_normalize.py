@@ -128,7 +128,8 @@ def normalize_transactions(df, fx_rates: dict, fx_sources: dict):
     df["currency"] = df["currency"].fillna("USD").apply(normalize_currency_code)
 
     present_currencies = sorted(df["currency"].unique().tolist())
-    missing = [c for c in present_currencies if fx_rates.get(c) is None]
+    # A missing, zero or negative rate can never be used to convert an amount
+    missing = [c for c in present_currencies if not fx_rates.get(c) or fx_rates.get(c) <= 0]
     if missing:
         raise MissingFXRateError(missing)
 
