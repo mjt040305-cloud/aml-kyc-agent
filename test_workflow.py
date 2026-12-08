@@ -27,6 +27,7 @@ results = []
 
 def check(name, cond, detail=""):
     results.append(bool(cond))
+    assert cond, f"{name} {detail}"
     print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f" - {detail}" if detail and not cond else ""))
 
 
